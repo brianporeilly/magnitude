@@ -357,6 +357,73 @@ fn unpack(image: &[u8]) -> Option<(Vec<(String, String)>, &[u8])> {
 mod tests {
     use super::*;
 
+    /// Driver and NVRTC bring-up before the model backend can admit Pascal.
+    #[test]
+    #[ignore = "requires an sm_60 GPU and Pascal-capable NVRTC"]
+    fn pascal_cubin_launches_through_cuda_graph() {
+        use crate::driver::{self, Allocation, Context, Driver, Edge, Graph, KernelNodeParams, Stream};
+        use seismic_lang::registry::{test_device_reached, TestDevice};
+        use std::ptr;
+
+        test_device_reached("launches a CUDA graph on sm_60");
+        let ordinal = (0..crate::device_count().expect("enumerate CUDA devices"))
+            .find(|&ordinal| {
+                crate::describe(ordinal)
+                    .expect("describe CUDA device")
+                    .compute_capability
+                    .architecture()
+                    == 60
+            })
+            .expect("an sm_60 CUDA device must be visible");
+        let compiled = nvrtc::compile_named(
+            r#"extern "C" __global__ void pascal_probe(unsigned int* output) { *output = 42; }"#,
+            "pascal_probe.cu",
+            60,
+            &["pascal_probe"],
+        )
+        .expect("compile the Pascal probe with the configured NVRTC");
+        let nvrtc::CompiledOutput::Cubin(image) = compiled.output else {
+            panic!("expected a native sm_60 CUBIN");
+        };
+        let driver = Driver::load().expect("load CUDA driver");
+        let context = Context::retain(driver, i32::try_from(ordinal).expect("CUDA device ordinal"))
+            .expect("retain Pascal CUDA context");
+        let record = TestDevice::opened(crate::BackendName::Cuda);
+        let (_module, functions) = driver::load_module(&context, &image, &[&compiled.lowered_names[0]])
+            .expect("load the sm_60 CUBIN");
+        let allocation = Allocation::new(&context, size_of::<u32>()).expect("allocate probe output");
+        let mut address = allocation.pointer;
+        let mut parameters = [ptr::from_mut(&mut address).cast()];
+        let mut graph = Graph::new(&context).expect("create CUDA graph");
+        graph
+            .push_kernel(
+                &KernelNodeParams {
+                    function: functions[0],
+                    grid: [1; 3],
+                    block: [1; 3],
+                    shared_bytes: 0,
+                    parameters: parameters.as_mut_ptr(),
+                    extra: ptr::null_mut(),
+                    kernel: ptr::null_mut(),
+                    context: ptr::null_mut(),
+                },
+                Edge::Complete,
+                &[],
+            )
+            .expect("add Pascal kernel node");
+        let exec = graph.instantiate().expect("instantiate CUDA graph");
+        let stream = Stream::new(&context).expect("create CUDA stream");
+        exec.upload(&stream).expect("upload CUDA graph");
+        exec.launch(&stream).expect("launch Pascal kernel");
+        stream.synchronize_direct().expect("finish Pascal kernel");
+        let mut output = [0; size_of::<u32>()];
+        allocation.download_at(0, &mut output).expect("read probe output");
+        assert_eq!(u32::from_ne_bytes(output), 42);
+        if let Some(record) = record {
+            record.ran();
+        }
+    }
+
     #[test]
     fn a_packed_image_keeps_each_expressions_lowered_name() {
         let lowered = vec![
